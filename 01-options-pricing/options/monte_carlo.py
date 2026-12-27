@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 
-from .black_scholes import _N
+from .black_scholes import _N, _check, _check_kind
 
 
 def european_mc(S, K, T, r, sigma, kind="call", q=0.0, n_paths=200_000, seed=0,
@@ -16,7 +16,8 @@ def european_mc(S, K, T, r, sigma, kind="call", q=0.0, n_paths=200_000, seed=0,
     is paired with -z, which cancels the odd part of the payoff's dependence
     on z and shrinks the standard error.
     """
-    sign = 1 if kind == "call" else -1
+    sign = _check_kind(kind)
+    _check(S, K, T, sigma)
     rng = np.random.default_rng(seed)
     z = rng.standard_normal(n_paths // 2 if antithetic else n_paths)
     drift = (r - q - 0.5 * sigma**2) * T
@@ -36,10 +37,13 @@ def geometric_asian_price(S, K, T, r, sigma, kind="call", q=0.0, n_steps=50) -> 
     The log of the geometric mean of lognormals is normal, so the price is a
     Black-Scholes-style formula with adjusted mean m and variance v.
     """
-    sign = 1 if kind == "call" else -1
+    sign = _check_kind(kind)
+    _check(S, K, T, sigma)
     n = n_steps
     m = math.log(S) + (r - q - 0.5 * sigma**2) * T * (n + 1) / (2 * n)
     v = sigma**2 * T * (n + 1) * (2 * n + 1) / (6 * n**2)
+    if v == 0:                               # expiry today or no volatility: the average is certain
+        return math.exp(-r * T) * max(sign * (math.exp(m) - K), 0.0)
     sv = math.sqrt(v)
     d1 = (m - math.log(K) + v) / sv
     d2 = d1 - sv
@@ -55,7 +59,8 @@ def asian_mc(S, K, T, r, sigma, kind="call", q=0.0, n_steps=50, n_paths=50_000, 
     variate. Returns a dict with the plain and controlled estimates so the
     variance reduction is visible.
     """
-    sign = 1 if kind == "call" else -1
+    sign = _check_kind(kind)
+    _check(S, K, T, sigma)
     rng = np.random.default_rng(seed)
     dt = T / n_steps
     z = rng.standard_normal((n_paths, n_steps))
@@ -67,7 +72,7 @@ def asian_mc(S, K, T, r, sigma, kind="call", q=0.0, n_steps=50, n_paths=50_000, 
     geo = disc * np.maximum(sign * (np.exp(log_paths.mean(axis=1)) - K), 0.0)
 
     cov = np.cov(arith, geo)
-    beta = cov[0, 1] / cov[1, 1]
+    beta = cov[0, 1] / cov[1, 1] if cov[1, 1] > 0 else 0.0
     geo_exact = geometric_asian_price(S, K, T, r, sigma, kind, q, n_steps)
     controlled = arith - beta * (geo - geo_exact)
 
@@ -75,5 +80,5 @@ def asian_mc(S, K, T, r, sigma, kind="call", q=0.0, n_steps=50, n_paths=50_000, 
     return {
         "plain": float(arith.mean()), "plain_se": se(arith),
         "price": float(controlled.mean()), "se": se(controlled),
-        "variance_reduction": float(arith.var() / controlled.var()),
+        "variance_reduction": float(arith.var() / controlled.var()) if controlled.var() > 0 else 1.0,
     }

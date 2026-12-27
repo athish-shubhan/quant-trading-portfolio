@@ -1,13 +1,10 @@
 import math
-import os
-import sys
 
 import pytest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
 from options import (asian_mc, crr_price, european_mc, geometric_asian_price,
                      greeks, implied_vol, price)
+from options.black_scholes import _d1d2
 
 BASE = dict(S=100.0, K=105.0, T=0.5, r=0.04, sigma=0.25)
 
@@ -43,10 +40,84 @@ def test_greeks_match_finite_differences(kind):
 @pytest.mark.parametrize("vol", [0.05, 0.3, 1.2])
 def test_implied_vol_round_trip(K, vol):
     p = price(100, K, 0.75, 0.03, vol, "put")
-    intrinsic = max(K * math.exp(-0.03 * 0.75) - 100, 0.0)
-    if p - intrinsic < 1e-6:
-        pytest.skip("no time value left, so the price carries no vol information")
-    assert implied_vol(p, 100, K, 0.75, 0.03, "put") == pytest.approx(vol, abs=1e-5)
+    if (K, vol) in ((60, 0.05), (160, 0.05)):
+        with pytest.raises(ValueError, match="too little time value"):
+            implied_vol(p, 100, K, 0.75, 0.03, "put")
+    else:
+        assert implied_vol(p, 100, K, 0.75, 0.03, "put") == pytest.approx(vol, abs=1e-6)
+
+
+def test_implied_vol_is_right_or_refused():
+    """Every answer over a wide range is close to the truth; the rest raise."""
+    answered = refused = 0
+    for K in (40, 50, 70, 100, 130, 200):
+        for T in (0.02, 0.25, 2.0):
+            for vol in (0.03, 0.1, 0.4, 2.0, 8.0):
+                for kind in ("call", "put"):
+                    p = price(100, K, T, 0.03, vol, kind, 0.02)
+                    try:
+                        found = implied_vol(p, 100, K, T, 0.03, kind, 0.02)
+                    except ValueError:
+                        refused += 1
+                        continue
+                    answered += 1
+                    assert found == pytest.approx(vol, abs=1e-4), (K, T, vol, kind)
+    assert answered > 100 and refused > 20
+
+
+def test_implied_vol_refuses_what_it_cannot_reach():
+    with pytest.raises(ValueError, match="above"):
+        implied_vol(price(100, 100, 0.1, 0, 12.0), 100, 100, 0.1, 0)
+    with pytest.raises(ValueError, match="arbitrage"):
+        implied_vol(100.0, 100, 100, 1.0, 0)
+
+
+@pytest.mark.parametrize("pricer", [
+    lambda kind: price(100, 60, 1, 0.02, 0.2, kind),
+    lambda kind: greeks(100, 60, 1, 0.02, 0.2, kind),
+    lambda kind: implied_vol(41.3, 100, 60, 1, 0.02, kind),
+    lambda kind: crr_price(100, 60, 1, 0.02, 0.2, kind),
+    lambda kind: european_mc(100, 60, 1, 0.02, 0.2, kind, n_paths=10),
+    lambda kind: asian_mc(100, 60, 1, 0.02, 0.2, kind, n_paths=10),
+    lambda kind: geometric_asian_price(100, 60, 1, 0.02, 0.2, kind),
+])
+def test_a_misspelt_option_type_is_an_error(pricer):
+    with pytest.raises(ValueError, match="kind"):
+        pricer("Call")
+
+
+@pytest.mark.parametrize("kind", ["call", "put"])
+@pytest.mark.parametrize("K", [80, 120])
+def test_expiry_day(kind, K):
+    intrinsic = max((100 - K) * (1 if kind == "call" else -1), 0)
+    assert price(100, K, 0, 0.05, 0.2, kind) == intrinsic
+    assert crr_price(100, K, 0, 0.05, 0.2, kind) == intrinsic
+    # the limit of the ordinary formula, one second before expiry
+    now, before = (greeks(100, K, T, 0.05, 0.2, kind, 0.01) for T in (0, 1 / (365 * 86400)))
+    assert now == pytest.approx(before, abs=1e-4)
+    with pytest.raises(ValueError, match="kink"):
+        greeks(100, 100, 0, 0.05, 0.2, kind)
+
+
+def test_impossible_inputs():
+    for bad in (dict(S=0), dict(K=-1), dict(T=-0.1), dict(sigma=-0.2), dict(S=math.nan)):
+        with pytest.raises(ValueError):
+            price(**{**BASE, **bad})
+
+
+def test_dividends():
+    """With a dividend yield an American call is worth more than a European one, and
+    all three methods still agree."""
+    q = 0.08
+    for kind in ("call", "put"):
+        exact = price(**BASE, kind=kind, q=q)
+        assert crr_price(**BASE, kind=kind, q=q, steps=2000) == pytest.approx(exact, abs=5e-3)
+        mc, se = european_mc(**BASE, kind=kind, q=q, seed=11)
+        assert abs(mc - exact) < 4 * se
+    american = crr_price(**BASE, kind="call", q=q, american=True)
+    assert american > crr_price(**BASE, kind="call", q=q) + 0.05
+    asian = asian_mc(**BASE, q=q, n_paths=20_000, seed=5)
+    assert abs(asian["price"] - asian["plain"]) < 4 * asian["plain_se"]
 
 
 def test_implied_vol_rejects_arbitrage():
@@ -89,3 +160,27 @@ def test_asian_control_variate():
     assert res["price"] > geometric_asian_price(**BASE)
     # Averaging lowers volatility, so an Asian call is cheaper than a vanilla.
     assert res["price"] < price(**BASE, kind="call")
+
+
+@pytest.mark.parametrize("T, sigma", [(0.0, 0.2), (1.0, 0.0)])
+@pytest.mark.parametrize("kind, sign", [("call", 1), ("put", -1)])
+def test_asian_without_time_or_volatility_is_the_certain_payoff(T, sigma, kind, sign):
+    from options.monte_carlo import asian_mc, geometric_asian_price
+
+    path = [100 * math.exp(0.05 * T * (i + 1) / 50) for i in range(50)]
+    for K in (90, 110):
+        mean = sum(path) / 50
+        want = math.exp(-0.05 * T) * max(sign * (mean - K), 0)
+        assert asian_mc(100, K, T, 0.05, sigma, kind, n_paths=100)["price"] == pytest.approx(want)
+        geo = math.exp(sum(map(math.log, path)) / 50)
+        want = math.exp(-0.05 * T) * max(sign * (geo - K), 0)
+        assert geometric_asian_price(100, K, T, 0.05, sigma, kind) == pytest.approx(want)
+
+
+def test_d1_d2_against_the_textbook_example():
+    """Put-call parity holds for any d1, d2, so it cannot check them. Hull prints
+    d1 = 0.7693, d2 = 0.6278, N(d1) = 0.7791 for the example above."""
+    assert _d1d2(42, 40, 0.5, 0.10, 0.20, 0) == pytest.approx((0.7693, 0.6278), abs=5e-5)
+    h = 1e-4
+    slope = (price(42 + h, 40, 0.5, 0.10, 0.20) - price(42 - h, 40, 0.5, 0.10, 0.20)) / (2 * h)
+    assert slope == pytest.approx(0.7791, abs=5e-5)

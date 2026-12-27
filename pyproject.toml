@@ -1,0 +1,13 @@
+[project]
+name = "quant-trading-portfolio"
+version = "1.0.0"
+description = "Small, tested projects on the ideas behind options market making"
+requires-python = ">=3.11"
+dependencies = ["numpy>=2.0"]
+
+[project.optional-dependencies]
+dev = ["matplotlib>=3.9", "pytest>=9.0.3"]
+
+[tool.pytest.ini_options]
+addopts = "--import-mode=importlib"
+pythonpath = ["01-options-pricing", "02-market-making-sim", "03-kuhn-poker-cfr", "04-kelly-bet-sizing", "05-make-me-a-market"]

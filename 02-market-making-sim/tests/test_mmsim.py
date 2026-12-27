@@ -1,13 +1,20 @@
-import os
-import sys
+import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
 from mmsim import BUY, SELL, OrderBook, Params, run_many
 from mmsim.sim import quotes
+from mmsim.toxic import Plain, Toxic
+
+
+ROOT = Path(__file__).parents[1]
+README = (ROOT / "README.md").read_text()
+
+
+def saved(name):
+    return json.loads((ROOT / "results" / name).read_text())
 
 
 def test_resting_orders_and_best_prices():
@@ -94,3 +101,29 @@ def test_inventory_strategy_cuts_risk():
     assert sym["mean_pnl"] > 0 and inv["mean_pnl"] > 0
     assert inv["std_pnl"] < 0.7 * sym["std_pnl"]
     assert inv["mean_abs_inventory"] < sym["mean_abs_inventory"]
+
+
+def test_avellaneda_stoikov_by_hand():
+    """q=2, half the session left, gamma=0.1, sigma=2, k=1.5: reservation price
+    100 - 2*0.1*4*0.5 = 99.6, spread 0.1*4*0.5 + 20 ln(1 + 1/15) = 1.490771."""
+    want = (98.854615, 100.345385)
+    assert quotes("inventory", 100, 2, 0.5, Params()) == pytest.approx(want, abs=1e-6)
+    bid, ask = Plain(Toxic(), 1).quote(2, 0.5)      # distances from the mid
+    assert (100 - bid, 100 + ask) == pytest.approx(want, abs=1e-6)
+
+
+def test_readme_figures_are_the_saved_results():
+    r = saved("strategies.json")
+    assert r["sessions"] == 1000
+    for name in ("symmetric", "inventory"):
+        cells = [f"{r[name][k]:.2f}" for k in
+                 ("mean_pnl", "std_pnl", "sharpe", "p05_pnl", "mean_abs_inventory")]
+        assert f"| {name.title()} | {' | '.join(cells)} |" in README
+    floor = saved("floor.json")
+    assert floor["sessions"] == 2000 and len(floor["rows"]) == 4
+    diffs = [row["mean_diff"][0] for row in floor["rows"]]
+    assert f"{min(diffs):+.2f} to {max(diffs):+.2f}" in README
+    f = lambda t: f"{t[0]:+.2f} [{t[1]:+.2f}, {t[2]:+.2f}]"
+    for r in saved("toxic.json")["rows"][1:]:
+        assert (f"| {r['informed']} | {r['plain_mean']:.2f} / {r['plain_sd']:.2f} | {r['aware_mean']:.2f} / {r['aware_sd']:.2f} "
+                f"| {f(r['mean_diff'])} | {f(r['ce_diff'])} |") in README

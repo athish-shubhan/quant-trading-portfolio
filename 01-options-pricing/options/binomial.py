@@ -5,11 +5,16 @@ import math
 
 import numpy as np
 
+from .black_scholes import _check, _check_kind
+
 
 def crr_price(S, K, T, r, sigma, kind="call", q=0.0, steps=500, american=False) -> float:
-    if kind not in ("call", "put"):
-        raise ValueError("kind must be 'call' or 'put'")
-    sign = 1 if kind == "call" else -1
+    sign = _check_kind(kind)
+    _check(S, K, T, sigma)
+    if steps < 1 or sigma == 0:
+        raise ValueError("the tree needs at least one step and a positive volatility")
+    if T == 0:
+        return max(sign * (S - K), 0.0)
     dt = T / steps
     u = math.exp(sigma * math.sqrt(dt))
     d = 1.0 / u

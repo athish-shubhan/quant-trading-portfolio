@@ -20,6 +20,10 @@ eu = crr_price(S, K, T, r, sigma, "put", steps=2000)
 am = crr_price(S, K, T, r, sigma, "put", steps=2000, american=True)
 print(f"   European {eu:.4f} | American {am:.4f} | premium {am - eu:.4f}")
 
+eu = crr_price(S, K, T, r, sigma, "call", q=0.08, steps=2000)
+am = crr_price(S, K, T, r, sigma, "call", q=0.08, steps=2000, american=True)
+print(f"   Call with an 8% dividend yield: European {eu:.4f} | American {am:.4f} | premium {am - eu:.4f}")
+
 print("\n4. Implied vol round trip")
 p = price(S, K, T, r, 0.3173, "call")
 print(f"   price {p:.4f} -> implied vol {implied_vol(p, S, K, T, r, 'call'):.6f} (true 0.3173)")

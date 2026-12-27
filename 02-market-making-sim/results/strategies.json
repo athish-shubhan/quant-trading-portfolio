@@ -1,0 +1,19 @@
+{
+ "sessions": 1000,
+ "symmetric": {
+  "mean_pnl": 67.76328899089356,
+  "std_pnl": 13.937577758983847,
+  "sharpe": 4.86191289208879,
+  "p05_pnl": 46.94297836171421,
+  "std_final_inventory": 8.29995718599134,
+  "mean_abs_inventory": 4.42193
+ },
+ "inventory": {
+  "mean_pnl": 64.90899692680225,
+  "std_pnl": 6.673013763438417,
+  "sharpe": 9.72708872300549,
+  "p05_pnl": 54.1089725804513,
+  "std_final_inventory": 3.0383717189808594,
+  "mean_abs_inventory": 0.993855
+ }
+}

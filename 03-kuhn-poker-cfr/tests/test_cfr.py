@@ -1,12 +1,20 @@
-import os
-import sys
+import json
+import random
+from itertools import product
+from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
-from cfr import (DEALS, KuhnCFR, best_response_value, exploitability,
+from cfr import (KuhnCFR, best_response_value, exploitability,
                  game_value, payoff)
+
+
+ROOT = Path(__file__).parents[1]
+README = (ROOT / "README.md").read_text()
+
+
+def saved(name):
+    return json.loads((ROOT / "results" / name).read_text())
 
 
 @pytest.fixture(scope="module")
@@ -57,5 +65,59 @@ def test_best_response_beats_or_matches_any_strategy(solved):
         assert best_response_value(strat, 1) >= -v - 1e-9
 
 
-def test_deals():
-    assert len(DEALS) == 6
+def test_known_exploitability():
+    """By hand. Player 1 always passes; player 2 always passes and always folds.
+    Best replies: player 1 bets everything and wins the ante (1). Player 2 bets
+    everything against a player 1 who folds, and also wins 1."""
+    fold = {(c, h): [1.0, 0.0] for c in range(3) for h in ("", "pb", "p", "b")}
+    assert best_response_value(fold, 0) == best_response_value(fold, 1) == 1
+    assert exploitability(fold) == 2
+
+
+def test_one_strategy_per_iteration():
+    """After one iteration the average is the first strategy, 50/50 everywhere:
+    regrets found on the first deals must not change play on the later ones."""
+    solver = KuhnCFR()
+    solver.train(1)
+    assert all(s == [0.5, 0.5] for s in solver.average().values())
+
+
+def equilibrium(alpha):
+    """Kuhn's family: P(bet or call) with J, Q, K at each decision."""
+    bet = {"": (alpha, 0, min(3 * alpha, 1)), "pb": (0, alpha + 1 / 3, 1),
+           "p": (1 / 3, 0, 1), "b": (0, 1 / 3, 1)}
+    return {(c, h): [1 - p, p] for h, cards in bet.items() for c, p in enumerate(cards)}
+
+
+@pytest.mark.parametrize("alpha", [0, 0.2, 1 / 3])
+def test_the_analytic_equilibria_cannot_be_exploited(alpha):
+    assert abs(exploitability(equilibrium(alpha))) < 1e-12
+    assert game_value(equilibrium(alpha)) == pytest.approx(-1 / 18)
+
+
+def test_bluffing_more_than_a_third_can_be_exploited():
+    assert exploitability(equilibrium(0.5)) > 0.08
+
+
+def test_readme_figures_are_the_saved_results():
+    r = saved("cfr.json")
+    assert r["iterations"] == 100_000
+    for t, e in r["trace"]:
+        assert f"| {t:,} | {e:.4f} |" in README
+    assert abs(r["game_value"] + 1 / 18) < 5e-5          # "four decimal places"
+    assert f"first player: {r['game_value']:.5f}" in README
+    for key in ("k_bet", "q_call", "p2_bluff", "p2_call"):
+        assert f"| {r[key]:.3f} |" in README
+    assert f"checked {1 - r['k_bet']:.0%} of the time" in README
+
+
+def test_best_response_against_every_pure_strategy():
+    """Off equilibrium, where the responder's choices are not indifferent."""
+    rng = random.Random(0)
+    for _ in range(20):
+        strat = {k: [1 - p, p] for k in uniform() for p in [rng.random()]}
+        for player in (0, 1):
+            mine = [(c, h) for c in range(3) for h in ("", "pb", "p", "b") if len(h) % 2 == player]
+            best = max((1 - 2 * player) * game_value({**strat, **{k: [1 - a, a] for k, a in zip(mine, pure)}})
+                       for pure in product((0, 1), repeat=len(mine)))
+            assert best_response_value(strat, player) == pytest.approx(best)

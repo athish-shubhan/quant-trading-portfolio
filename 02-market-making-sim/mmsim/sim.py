@@ -13,9 +13,7 @@ Market model
     immediate-or-cancel order at that limit, so the chance of filling a quote
     at distance delta from mid is A*dt*exp(-k*delta), the intensity assumed
     in the paper.
-  * Optional informed flow: with probability `informed`, the taker knows the
-    direction of the next mid move and only trades in that direction
-    (adverse selection).
+Nobody here knows more than the maker. toxic.py adds takers who do.
 """
 from __future__ import annotations
 
@@ -38,19 +36,22 @@ class Params:
     gamma: float = 0.1     # risk aversion
     k: float = 1.5         # decay of fill probability with quote distance
     A: float = 140.0       # arrival rate of takers
-    informed: float = 0.0  # fraction of takers who know the next move
+
+
+def as_half_spread(p: Params, time_left):
+    return p.gamma * p.sigma**2 * time_left / 2 + math.log(1 + p.gamma / p.k) / p.gamma
 
 
 def quotes(strategy, mid, inventory, time_left, p: Params):
     """Return (bid, ask) in price units."""
-    spread = p.gamma * p.sigma**2 * time_left + (2 / p.gamma) * math.log(1 + p.gamma / p.k)
+    half = as_half_spread(p, time_left)
     if strategy == "inventory":
         centre = mid - inventory * p.gamma * p.sigma**2 * time_left
     elif strategy == "symmetric":
         centre = mid
     else:
         raise ValueError(strategy)
-    return centre - spread / 2, centre + spread / 2
+    return centre - half, centre + half
 
 
 def simulate(strategy, p: Params, rng) -> dict:
@@ -74,8 +75,6 @@ def simulate(strategy, p: Params, rng) -> dict:
         for side in (BUY, SELL):
             if rng.random() >= p.A * p.dt:
                 continue
-            if rng.random() < p.informed and side * move < 0:
-                continue  # informed taker will not trade against the next move
             reservation = mid + side * rng.exponential(1 / p.k)
             limit = math.floor(reservation / TICK) if side == BUY else math.ceil(reservation / TICK)
             _, trades = book.submit("taker", side, limit, 1, ioc=True)

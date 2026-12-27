@@ -17,22 +17,23 @@ import math
 import random
 import sys
 
+# Things most people can bracket but not recall. tests/ computes the ones that can
+# be computed.
 QUESTIONS = [
-    ("Keys on a standard piano", 88),
     ("Bones in the adult human body", 206),
     ("Height of Mount Everest in metres", 8849),
     ("Speed of sound in air at 20 C, in m/s", 343),
-    ("UN member states", 193),
     ("Mean diameter of the Earth in km", 12742),
-    ("Length of a marathon in metres", 42195),
-    ("Seconds in a day", 86400),
-    ("Sum of the integers 1 to 100", 5050),
     ("Primes below 1000", 168),
+    ("Primes below 100,000", 9592),
     ("Squares of all sizes on a chessboard", 204),
     ("Distinct 5-card hands from a 52-card deck", 2598960),
     ("5-card hands that are flushes (including straight flushes)", 5148),
-    ("Expected flips of a fair coin to see two heads in a row", 6),
-    ("Ways to arrange 8 non-attacking rooks on a chessboard (8!)", 40320),
+    ("Ways to arrange 8 non-attacking rooks on a chessboard", 40320),
+    ("Digits in 100 factorial", 158),
+    ("Ways to change one dollar into 1, 5, 10, 25 and 50 cent coins", 292),
+    ("Ways to write 50 as a sum of positive whole numbers, ignoring order", 204226),
+    ("Ways to seat 8 people so that nobody gets their own chair", 14833),
 ]
 
 WIDTHS = (0.40, 0.20, 0.10)
@@ -40,7 +41,7 @@ NOISE = 0.10  # counterparty's estimate is within roughly +/-10% of the truth
 
 
 def valid_quote(bid, ask, max_width) -> bool:
-    return 0 < bid < ask and (ask - bid) <= max_width * (bid + ask) / 2 * (1 + 1e-9)
+    return 0 < bid < ask < math.inf and (ask - bid) <= max_width * (bid + ask) / 2 * (1 + 1e-9)
 
 
 def play_question(truth, quoter, rng, widths=WIDTHS, noise=NOISE):
@@ -85,18 +86,96 @@ def make_bot(prior_mid, update=True):
     return quoter
 
 
-def bot_experiment(n=20_000, prior_error=0.30, seed=0):
-    """Average PnL per question of the updating and non-updating bots,
-    when the bot's own prior is off by a lognormal error."""
+def bayes_bot(prior_mid, prior_error=0.30, noise=NOISE, cells=1200):
+    """Quotes the market with the best expected PnL, given everything seen so far.
+
+    Belief: log(truth) is normal around log(prior_mid) with sd `prior_error`, and
+    the counterparty's estimate is the truth times a lognormal error of sd `noise`.
+    Every answer (buy, sell, pass) puts the estimate in an interval. Integrating
+    over that interval on a grid gives the chance and cost of being traded with.
+    It looks one quote ahead; it does not plan to learn from a quote.
+    """
+    spread = math.hypot(prior_error, noise)          # sd of log(estimate / prior_mid)
+    grid = [(i + 0.5) / cells * 10 * spread - 5 * spread for i in range(cells)]
+    weight = [math.exp(-0.5 * (x / spread) ** 2) for x in grid]
+    keep = prior_error**2 / spread**2                # how far to believe the estimate
+    # E[1 / truth | estimate], in units of prior_mid; PnL is in percent of the truth
+    inverse = [math.exp(-keep * x + prior_error**2 * noise**2 / spread**2 / 2) for x in grid]
+
+    def quoter(max_width, history):
+        lo, hi = -math.inf, math.inf
+        for bid, ask, action in history:
+            b, a = math.log(bid / prior_mid), math.log(ask / prior_mid)
+            if action == "buy":
+                lo = max(lo, a)
+            elif action == "sell":
+                hi = min(hi, b)
+            else:
+                lo, hi = max(lo, b), min(hi, a)
+        inside = [k for k, x in enumerate(grid) if lo <= x <= hi]
+        if not inside:                               # further out than the grid reaches
+            edge = lo if lo > -math.inf else hi
+            return _around(prior_mid * math.exp(edge), max_width)
+        # running totals from the left: probability, and probability * E[1/truth]
+        p, v = [0.0], [0.0]
+        for k in inside:
+            p.append(p[-1] + weight[k])
+            v.append(v[-1] + weight[k] * inverse[k])
+        first, step = inside[0], grid[1] - grid[0]
+
+        def below(level):
+            return min(max(round((math.log(level) - grid[first]) / step + 0.5), 0), len(inside))
+
+        best, best_mid = -math.inf, None
+        for k in range(0, cells, 2):   # the best centre can lie outside `inside`: buy back cheaply after a sale
+            mid = math.exp(grid[k])
+            bid, ask = _around(mid, max_width)
+            i, j = below(bid), below(ask)
+            gain = ask * (v[-1] - v[j]) - (p[-1] - p[j]) + p[i] - bid * v[i]
+            if gain > best:
+                best, best_mid = gain, mid
+        return _around(prior_mid * best_mid, max_width)
+    return quoter
+
+
+def _around(mid, width):
+    return mid * (1 - width / 2), mid * (1 + width / 2)
+
+
+BOTS = {
+    "stubborn": lambda prior, sd: make_bot(prior, update=False),
+    "last trade": lambda prior, sd: make_bot(prior, update=True),
+    "Bayes": lambda prior, sd: bayes_bot(prior, sd),
+}
+
+
+def _replay(quoter, prior_mid):
+    """Bots scale with their prior, so each of the 1 + 3 + 9 quotes is worked out once."""
+    unit, memo = quoter(1.0), {}
+
+    def quote(max_width, history):
+        key = tuple(action for _, _, action in history)
+        if key not in memo:
+            memo[key] = unit(max_width, history)
+        return memo[key]
+    return quote
+
+
+def bot_experiment(n=20_000, prior_error=0.30, seed=0, noise=NOISE):
+    """Average PnL per question in % of the truth, as (mean, standard error), when
+    the bot's prior is off by a lognormal error. All bots get the same questions."""
     results = {}
-    for update in (False, True):
+    for name, make in BOTS.items():
         rng = random.Random(seed)
-        total = 0.0
+        quote = _replay(lambda prior, make=make: make(prior, prior_error), 1.0)
+        pnl = []
         for _ in range(n):
-            truth = 1000.0
-            prior = truth * math.exp(rng.gauss(0, prior_error))
-            total += play_question(truth, make_bot(prior, update), rng)[0]
-        results["updating" if update else "stubborn"] = total / n
+            # in units of the prior: truth = exp(-error)
+            truth = math.exp(-rng.gauss(0, prior_error))
+            pnl.append(play_question(truth, quote, rng, noise=noise)[0])
+        mean = sum(pnl) / n
+        sd = math.sqrt(sum((x - mean) ** 2 for x in pnl) / (n - 1))
+        results[name] = (mean, sd / math.sqrt(n))
     return results
 
 
@@ -117,10 +196,11 @@ def human_quoter(max_width, history):
 
 def main():
     if "--auto" in sys.argv:
-        r = bot_experiment()
-        print("Average PnL per question (% of true value), prior off by ~30%:")
-        for name, v in r.items():
-            print(f"  {name:9s} {v:+.2f}")
+        print("Average PnL per question, in % of the true value (standard error)")
+        for prior_error in (0.10, 0.30):
+            print(f"  prior off by about {prior_error:.0%}, counterparty by about {NOISE:.0%}")
+            for name, (mean, se) in bot_experiment(prior_error=prior_error).items():
+                print(f"    {name:10s} {mean:+7.2f} ({se:.2f})")
         return
     rng = random.Random()
     total = 0.0
@@ -146,4 +226,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (EOFError, KeyboardInterrupt):
+        print("\nStopped.")
